@@ -1,367 +1,347 @@
-/* USER CODE BEGIN Header */
-/**
-  ******************************************************************************
-  * @file           : main.c
-  * @brief          : Lab 8 (Lecture 9) - 8a baseline: node + gateway, no security
-  *                   USART1 (PA9/PA10 = D8/D2)      -> ESP32-S3 board A (node)
-  *                   USART6 (PC6/PC7 = CN10-4 / D9) -> ESP32-S3 board B (gateway)
-  *                   USART2 (PA2/PA3)               -> console, ST-LINK VCP (COM9)
-  *                   TIM2  : 1 us free-running 32-bit counter
-  *                   DWT   : CPU cycle counter (for Lab 8c)
-  ******************************************************************************
-  */
-/* USER CODE END Header */
-/* Includes ------------------------------------------------------------------*/
-#include "main.h"
-#include "tim.h"
-#include "usart.h"
-#include "gpio.h"
+/* main.c - Application main entry point */
 
-/* Private includes ----------------------------------------------------------*/
-/* USER CODE BEGIN Includes */
+/*
+ * SPDX-FileCopyrightText: 2017 Intel Corporation
+ * SPDX-FileContributor: 2018-2026 Espressif Systems (Shanghai) CO LTD
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 #include <stdio.h>
 #include <string.h>
-#include "app.h"
-#include "mbedtls/aes.h"
-/* USER CODE END Includes */
+#include <inttypes.h>
 
-/* Private typedef -----------------------------------------------------------*/
-/* USER CODE BEGIN PTD */
+#include "esp_log.h"
+#include "esp_bt.h"   /* Lab 9, Level 3: esp_ble_tx_power_set */
+#include "nvs_flash.h"
 
-/* USER CODE END PTD */
+#include "esp_ble_mesh_defs.h"
+#include "esp_ble_mesh_common_api.h"
+#include "esp_ble_mesh_networking_api.h"
+#include "esp_ble_mesh_provisioning_api.h"
+#include "esp_ble_mesh_config_model_api.h"
+#include "esp_ble_mesh_generic_model_api.h"
+#include "esp_ble_mesh_local_data_operation_api.h"
 
-/* Private define ------------------------------------------------------------*/
-/* USER CODE BEGIN PD */
+#include "board.h"
+#include "ble_mesh_example_init.h"
 
-/* USER CODE END PD */
+#define TAG "EXAMPLE"
 
-/* Private macro -------------------------------------------------------------*/
-/* USER CODE BEGIN PM */
+#define CID_ESP 0x02E5
 
-/* USER CODE END PM */
+static uint8_t dev_uuid[16] = { 0xdd, 0xdd };
 
-/* Private variables ---------------------------------------------------------*/
+static esp_ble_mesh_cfg_srv_t config_server = {
+    /* 3 transmissions with 20ms interval */
+    .net_transmit = ESP_BLE_MESH_TRANSMIT(2, 20),
+    .relay = ESP_BLE_MESH_RELAY_DISABLED,
+    .relay_retransmit = ESP_BLE_MESH_TRANSMIT(2, 20),
+    .beacon = ESP_BLE_MESH_BEACON_ENABLED,
+#if defined(CONFIG_BLE_MESH_GATT_PROXY_SERVER)
+    .gatt_proxy = ESP_BLE_MESH_GATT_PROXY_ENABLED,
+#else
+    .gatt_proxy = ESP_BLE_MESH_GATT_PROXY_NOT_SUPPORTED,
+#endif
+#if defined(CONFIG_BLE_MESH_FRIEND)
+    .friend_state = ESP_BLE_MESH_FRIEND_ENABLED,
+#else
+    .friend_state = ESP_BLE_MESH_FRIEND_NOT_SUPPORTED,
+#endif
+    .default_ttl = 7,
+};
 
-/* USER CODE BEGIN PV */
-/* receive ring buffers: USART1 = board A, USART6 = board B, USART2 = console
-   (rb_t and RB_SIZE are in app.h) */
-rb_t rb1, rb6, rb2;
-uint8_t rx1, rx6, rx2;   /* one-byte buffers for HAL_UART_Receive_IT */
-/* USER CODE END PV */
+ESP_BLE_MESH_MODEL_PUB_DEFINE(onoff_pub_0, 2 + 3, ROLE_NODE);
+static esp_ble_mesh_gen_onoff_srv_t onoff_server_0 = {
+    .rsp_ctrl = {
+        .get_auto_rsp = ESP_BLE_MESH_SERVER_AUTO_RSP,
+        .set_auto_rsp = ESP_BLE_MESH_SERVER_AUTO_RSP,
+    },
+};
 
-/* Private function prototypes -----------------------------------------------*/
-void SystemClock_Config(void);
-/* USER CODE BEGIN PFP */
+ESP_BLE_MESH_MODEL_PUB_DEFINE(onoff_pub_1, 2 + 3, ROLE_NODE);
+static esp_ble_mesh_gen_onoff_srv_t onoff_server_1 = {
+    .rsp_ctrl = {
+        .get_auto_rsp = ESP_BLE_MESH_SERVER_RSP_BY_APP,
+        .set_auto_rsp = ESP_BLE_MESH_SERVER_RSP_BY_APP,
+    },
+};
 
-/* USER CODE END PFP */
+ESP_BLE_MESH_MODEL_PUB_DEFINE(onoff_pub_2, 2 + 3, ROLE_NODE);
+static esp_ble_mesh_gen_onoff_srv_t onoff_server_2 = {
+    .rsp_ctrl = {
+        .get_auto_rsp = ESP_BLE_MESH_SERVER_AUTO_RSP,
+        .set_auto_rsp = ESP_BLE_MESH_SERVER_RSP_BY_APP,
+    },
+};
 
-/* Private user code ---------------------------------------------------------*/
-/* USER CODE BEGIN 0 */
+static esp_ble_mesh_model_t root_models[] = {
+    ESP_BLE_MESH_MODEL_CFG_SRV(&config_server),
+    ESP_BLE_MESH_MODEL_GEN_ONOFF_SRV(&onoff_pub_0, &onoff_server_0),
+};
 
-/* printf -> USART2 (syscalls.c calls __io_putchar for every character) */
-int __io_putchar(int ch)
+static esp_ble_mesh_model_t extend_model_0[] = {
+    ESP_BLE_MESH_MODEL_GEN_ONOFF_SRV(&onoff_pub_1, &onoff_server_1),
+};
+
+static esp_ble_mesh_model_t extend_model_1[] = {
+    ESP_BLE_MESH_MODEL_GEN_ONOFF_SRV(&onoff_pub_2, &onoff_server_2),
+};
+
+static esp_ble_mesh_elem_t elements[] = {
+    ESP_BLE_MESH_ELEMENT(0, root_models, ESP_BLE_MESH_MODEL_NONE),
+    ESP_BLE_MESH_ELEMENT(0, extend_model_0, ESP_BLE_MESH_MODEL_NONE),
+    ESP_BLE_MESH_ELEMENT(0, extend_model_1, ESP_BLE_MESH_MODEL_NONE),
+};
+
+static esp_ble_mesh_comp_t composition = {
+    .cid = CID_ESP,
+    .element_count = ARRAY_SIZE(elements),
+    .elements = elements,
+};
+
+/* Disable OOB security for SILabs Android app */
+static esp_ble_mesh_prov_t provision = {
+    .uuid = dev_uuid,
+#if 0
+    .output_size = 4,
+    .output_actions = ESP_BLE_MESH_DISPLAY_NUMBER,
+    .input_size = 4,
+    .input_actions = ESP_BLE_MESH_PUSH,
+#else
+    .output_size = 0,
+    .output_actions = 0,
+#endif
+};
+
+static void prov_complete(uint16_t net_idx, uint16_t addr, uint8_t flags, uint32_t iv_index)
 {
-    uint8_t c = (uint8_t)ch;
-    HAL_UART_Transmit(&huart2, &c, 1, HAL_MAX_DELAY);
-    return ch;
+    ESP_LOGI(TAG, "net_idx: 0x%04x, addr: 0x%04x", net_idx, addr);
+    ESP_LOGI(TAG, "flags: 0x%02x, iv_index: 0x%08" PRIx32, flags, iv_index);
 }
 
-static void rb_put(rb_t *r, uint8_t b)
+static void example_change_led_state(esp_ble_mesh_model_t *model,
+                                     esp_ble_mesh_msg_ctx_t *ctx, uint8_t onoff)
 {
-    uint16_t n = (uint16_t)((r->h + 1) % RB_SIZE);
-    if (n != r->t) {            /* if full, the byte is dropped */
-        r->d[r->h] = b;
-        r->h = n;
+    uint16_t primary_addr = esp_ble_mesh_get_primary_element_address();
+    uint8_t elem_count = esp_ble_mesh_get_element_count();
+    uint8_t i;
+
+    if (ESP_BLE_MESH_ADDR_IS_UNICAST(ctx->recv_dst)) {
+        for (i = 0; i < elem_count; i++) {
+            if (ctx->recv_dst == (primary_addr + i)) {
+                ESP_LOGI(TAG, "Recv onoff message (unicast 0x%04x), element index %d, onoff %s",
+                         ctx->recv_dst, i, onoff ? "ON" : "OFF");
+            }
+        }
+    } else if (ESP_BLE_MESH_ADDR_IS_GROUP(ctx->recv_dst)) {
+        if (esp_ble_mesh_is_model_subscribed_to_group(model, ctx->recv_dst)) {
+            ESP_LOGI(TAG, "Recv onoff message (group 0x%04x), element index %d, onoff %s",
+                     ctx->recv_dst, (int)(model->element->element_addr - primary_addr), onoff ? "ON" : "OFF");
+        }
+    } else if (ctx->recv_dst == 0xFFFF) {
+        ESP_LOGI(TAG, "Recv onoff message (broadcast), element index %d, onoff %s",
+                 (int)(model->element->element_addr - primary_addr), onoff ? "ON" : "OFF");
     }
 }
 
-int rb_get(rb_t *r, uint8_t *b)
+static void example_handle_gen_onoff_msg(esp_ble_mesh_model_t *model,
+                                         esp_ble_mesh_msg_ctx_t *ctx,
+                                         esp_ble_mesh_server_recv_gen_onoff_set_t *set)
 {
-    if (r->h == r->t) return 0; /* empty */
-    *b = r->d[r->t];
-    r->t = (uint16_t)((r->t + 1) % RB_SIZE);
-    return 1;
-}
+    esp_ble_mesh_gen_onoff_srv_t *srv = (esp_ble_mesh_gen_onoff_srv_t *)model->user_data;
 
-/* called by HAL from the USARTx interrupt when one byte has arrived */
-void HAL_UART_RxCpltCallback(UART_HandleTypeDef *h)
-{
-    if (h == &huart1) { rb_put(&rb1, rx1); HAL_UART_Receive_IT(&huart1, &rx1, 1); }
-    if (h == &huart6) { rb_put(&rb6, rx6); HAL_UART_Receive_IT(&huart6, &rx6, 1); }
-    if (h == &huart2) { rb_put(&rb2, rx2); HAL_UART_Receive_IT(&huart2, &rx2, 1); }
-}
-
-/* on an overrun etc. HAL stops receiving: restart it */
-void HAL_UART_ErrorCallback(UART_HandleTypeDef *h)
-{
-    if (h == &huart1) HAL_UART_Receive_IT(&huart1, &rx1, 1);
-    if (h == &huart6) HAL_UART_Receive_IT(&huart6, &rx6, 1);
-    if (h == &huart2) HAL_UART_Receive_IT(&huart2, &rx2, 1);
-}
-
-/* microseconds since start-up (TIM2, prescaler 84-1, 32 bit) */
-static inline uint32_t us_now(void)
-{
-    return __HAL_TIM_GET_COUNTER(&htim2);
-}
-
-/* ---- Lab 8c: AES-CMAC (RFC 4493), built on mbedtls AES-128-ECB ----
-   The CubeMX mbedTLS pack has no cmac.c, so we implement CMAC ourselves
-   on top of mbedtls_aes (aes.c is present). This aes_cmac() is reused by
-   the command verifier. */
-static void print_hex(const char *label, const uint8_t *d, int n)
-{
-    printf("%s", label);
-    for (int i = 0; i < n; i++) printf("%02X", d[i]);
-    printf("\r\n");
-}
-
-static void aes_ecb_enc(const uint8_t key[16], const uint8_t in[16], uint8_t out[16])
-{
-    mbedtls_aes_context a;
-    mbedtls_aes_init(&a);
-    mbedtls_aes_setkey_enc(&a, key, 128);
-    mbedtls_aes_crypt_ecb(&a, MBEDTLS_AES_ENCRYPT, in, out);
-    mbedtls_aes_free(&a);
-}
-
-static void cmac_shift_left(const uint8_t *in, uint8_t *out)
-{
-    uint8_t carry = 0;
-    for (int i = 15; i >= 0; i--) {
-        out[i] = (uint8_t)((in[i] << 1) | carry);
-        carry = (in[i] & 0x80) ? 1 : 0;
+    switch (ctx->recv_op) {
+    case ESP_BLE_MESH_MODEL_OP_GEN_ONOFF_GET:
+        esp_ble_mesh_server_model_send_msg(model, ctx,
+            ESP_BLE_MESH_MODEL_OP_GEN_ONOFF_STATUS, sizeof(srv->state.onoff), &srv->state.onoff);
+        break;
+    case ESP_BLE_MESH_MODEL_OP_GEN_ONOFF_SET:
+    case ESP_BLE_MESH_MODEL_OP_GEN_ONOFF_SET_UNACK:
+        if (set->op_en == false) {
+            srv->state.onoff = set->onoff;
+        } else {
+            /* TODO: Delay and state transition */
+            srv->state.onoff = set->onoff;
+        }
+        if (ctx->recv_op == ESP_BLE_MESH_MODEL_OP_GEN_ONOFF_SET) {
+            esp_ble_mesh_server_model_send_msg(model, ctx,
+                ESP_BLE_MESH_MODEL_OP_GEN_ONOFF_STATUS, sizeof(srv->state.onoff), &srv->state.onoff);
+        }
+        esp_ble_mesh_model_publish(model, ESP_BLE_MESH_MODEL_OP_GEN_ONOFF_STATUS,
+            sizeof(srv->state.onoff), &srv->state.onoff, ROLE_NODE);
+        example_change_led_state(model, ctx, srv->state.onoff);
+        break;
+    default:
+        break;
     }
 }
 
-/* AES-CMAC of msg[0..len) with 16-byte key -> mac[16] */
-void aes_cmac(const uint8_t key[16], const uint8_t *msg, size_t len, uint8_t mac[16])
+static void example_ble_mesh_provisioning_cb(esp_ble_mesh_prov_cb_event_t event,
+                                             esp_ble_mesh_prov_cb_param_t *param)
 {
-    const uint8_t Rb = 0x87;
-    uint8_t L[16], K1[16], K2[16], Z[16] = {0};
+    switch (event) {
+    case ESP_BLE_MESH_PROV_REGISTER_COMP_EVT:
+        ESP_LOGI(TAG, "ESP_BLE_MESH_PROV_REGISTER_COMP_EVT, err_code %d", param->prov_register_comp.err_code);
+        break;
+    case ESP_BLE_MESH_NODE_PROV_ENABLE_COMP_EVT:
+        ESP_LOGI(TAG, "ESP_BLE_MESH_NODE_PROV_ENABLE_COMP_EVT, err_code %d", param->node_prov_enable_comp.err_code);
+        break;
+    case ESP_BLE_MESH_NODE_PROV_LINK_OPEN_EVT:
+        ESP_LOGI(TAG, "ESP_BLE_MESH_NODE_PROV_LINK_OPEN_EVT, bearer %s",
+            param->node_prov_link_open.bearer == ESP_BLE_MESH_PROV_ADV ? "PB-ADV" : "PB-GATT");
+        break;
+    case ESP_BLE_MESH_NODE_PROV_LINK_CLOSE_EVT:
+        ESP_LOGI(TAG, "ESP_BLE_MESH_NODE_PROV_LINK_CLOSE_EVT, bearer %s",
+            param->node_prov_link_close.bearer == ESP_BLE_MESH_PROV_ADV ? "PB-ADV" : "PB-GATT");
+        break;
+    case ESP_BLE_MESH_NODE_PROV_COMPLETE_EVT:
+        ESP_LOGI(TAG, "ESP_BLE_MESH_NODE_PROV_COMPLETE_EVT");
+        prov_complete(param->node_prov_complete.net_idx, param->node_prov_complete.addr,
+            param->node_prov_complete.flags, param->node_prov_complete.iv_index);
+        break;
+    case ESP_BLE_MESH_NODE_PROV_RESET_EVT:
+        ESP_LOGI(TAG, "ESP_BLE_MESH_NODE_PROV_RESET_EVT");
+        break;
+    case ESP_BLE_MESH_NODE_SET_UNPROV_DEV_NAME_COMP_EVT:
+        ESP_LOGI(TAG, "ESP_BLE_MESH_NODE_SET_UNPROV_DEV_NAME_COMP_EVT, err_code %d", param->node_set_unprov_dev_name_comp.err_code);
+        break;
+    default:
+        break;
+    }
+}
 
-    aes_ecb_enc(key, Z, L);                       /* L = AES(key, 0^128) */
-    cmac_shift_left(L, K1);
-    if (L[0] & 0x80) K1[15] ^= Rb;
-    cmac_shift_left(K1, K2);
-    if (K1[0] & 0x80) K2[15] ^= Rb;
+static void example_ble_mesh_generic_server_cb(esp_ble_mesh_generic_server_cb_event_t event,
+                                               esp_ble_mesh_generic_server_cb_param_t *param)
+{
+    esp_ble_mesh_gen_onoff_srv_t *srv;
+    ESP_LOGI(TAG, "event 0x%02x, opcode 0x%04" PRIx32 ", src 0x%04x, dst 0x%04x",
+        event, param->ctx.recv_op, param->ctx.addr, param->ctx.recv_dst);
 
-    size_t n = (len + 15) / 16;
-    int complete;
-    if (n == 0) { n = 1; complete = 0; }
-    else complete = (len % 16 == 0);
+    switch (event) {
+    case ESP_BLE_MESH_GENERIC_SERVER_STATE_CHANGE_EVT:
+        ESP_LOGI(TAG, "ESP_BLE_MESH_GENERIC_SERVER_STATE_CHANGE_EVT");
+        if (param->ctx.recv_op == ESP_BLE_MESH_MODEL_OP_GEN_ONOFF_SET ||
+            param->ctx.recv_op == ESP_BLE_MESH_MODEL_OP_GEN_ONOFF_SET_UNACK) {
+            ESP_LOGI(TAG, "onoff 0x%02x", param->value.state_change.onoff_set.onoff);
+            example_change_led_state(param->model, &param->ctx, param->value.state_change.onoff_set.onoff);
+        }
+        break;
+    case ESP_BLE_MESH_GENERIC_SERVER_RECV_GET_MSG_EVT:
+        ESP_LOGI(TAG, "ESP_BLE_MESH_GENERIC_SERVER_RECV_GET_MSG_EVT");
+        if (param->ctx.recv_op == ESP_BLE_MESH_MODEL_OP_GEN_ONOFF_GET) {
+            srv = (esp_ble_mesh_gen_onoff_srv_t *)param->model->user_data;
+            ESP_LOGI(TAG, "onoff 0x%02x", srv->state.onoff);
+            example_handle_gen_onoff_msg(param->model, &param->ctx, NULL);
+        }
+        break;
+    case ESP_BLE_MESH_GENERIC_SERVER_RECV_SET_MSG_EVT:
+        ESP_LOGI(TAG, "ESP_BLE_MESH_GENERIC_SERVER_RECV_SET_MSG_EVT");
+        if (param->ctx.recv_op == ESP_BLE_MESH_MODEL_OP_GEN_ONOFF_SET ||
+            param->ctx.recv_op == ESP_BLE_MESH_MODEL_OP_GEN_ONOFF_SET_UNACK) {
+            ESP_LOGI(TAG, "onoff 0x%02x, tid 0x%02x", param->value.set.onoff.onoff, param->value.set.onoff.tid);
+            if (param->value.set.onoff.op_en) {
+                ESP_LOGI(TAG, "trans_time 0x%02x, delay 0x%02x",
+                    param->value.set.onoff.trans_time, param->value.set.onoff.delay);
+            }
+            example_handle_gen_onoff_msg(param->model, &param->ctx, &param->value.set.onoff);
+        }
+        break;
+    default:
+        ESP_LOGE(TAG, "Unknown Generic Server event 0x%02x", event);
+        break;
+    }
+}
 
-    uint8_t M_last[16];
-    size_t last = (n - 1) * 16;
-    if (complete) {
-        for (int i = 0; i < 16; i++) M_last[i] = msg[last + i] ^ K1[i];
-    } else {
-        size_t rem = len - last;
-        for (size_t i = 0; i < 16; i++) {
-            uint8_t b = (i < rem) ? msg[last + i] : (i == rem ? 0x80 : 0x00);
-            M_last[i] = b ^ K2[i];
+static void example_ble_mesh_config_server_cb(esp_ble_mesh_cfg_server_cb_event_t event,
+                                              esp_ble_mesh_cfg_server_cb_param_t *param)
+{
+    if (event == ESP_BLE_MESH_CFG_SERVER_STATE_CHANGE_EVT) {
+        switch (param->ctx.recv_op) {
+        case ESP_BLE_MESH_MODEL_OP_APP_KEY_ADD:
+            ESP_LOGI(TAG, "ESP_BLE_MESH_MODEL_OP_APP_KEY_ADD");
+            ESP_LOGI(TAG, "net_idx 0x%04x, app_idx 0x%04x",
+                param->value.state_change.appkey_add.net_idx,
+                param->value.state_change.appkey_add.app_idx);
+            ESP_LOG_BUFFER_HEX("AppKey", param->value.state_change.appkey_add.app_key, 16);
+            break;
+        case ESP_BLE_MESH_MODEL_OP_MODEL_APP_BIND:
+            ESP_LOGI(TAG, "ESP_BLE_MESH_MODEL_OP_MODEL_APP_BIND");
+            ESP_LOGI(TAG, "elem_addr 0x%04x, app_idx 0x%04x, cid 0x%04x, mod_id 0x%04x",
+                param->value.state_change.mod_app_bind.element_addr,
+                param->value.state_change.mod_app_bind.app_idx,
+                param->value.state_change.mod_app_bind.company_id,
+                param->value.state_change.mod_app_bind.model_id);
+            break;
+        case ESP_BLE_MESH_MODEL_OP_MODEL_SUB_ADD:
+            ESP_LOGI(TAG, "ESP_BLE_MESH_MODEL_OP_MODEL_SUB_ADD");
+            ESP_LOGI(TAG, "elem_addr 0x%04x, sub_addr 0x%04x, cid 0x%04x, mod_id 0x%04x",
+                param->value.state_change.mod_sub_add.element_addr,
+                param->value.state_change.mod_sub_add.sub_addr,
+                param->value.state_change.mod_sub_add.company_id,
+                param->value.state_change.mod_sub_add.model_id);
+            break;
+        default:
+            break;
         }
     }
+}
 
-    uint8_t X[16] = {0}, Y[16];
-    for (size_t i = 0; i < n - 1; i++) {
-        for (int j = 0; j < 16; j++) Y[j] = X[j] ^ msg[i * 16 + j];
-        aes_ecb_enc(key, Y, X);
+static esp_err_t ble_mesh_init(void)
+{
+    esp_err_t err = ESP_OK;
+
+    esp_ble_mesh_register_prov_callback(example_ble_mesh_provisioning_cb);
+    esp_ble_mesh_register_config_server_callback(example_ble_mesh_config_server_cb);
+    esp_ble_mesh_register_generic_server_callback(example_ble_mesh_generic_server_cb);
+
+    err = esp_ble_mesh_init(&provision, &composition);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to initialize mesh stack (err %d)", err);
+        return err;
     }
-    for (int j = 0; j < 16; j++) Y[j] = M_last[j] ^ X[j];
-    aes_ecb_enc(key, Y, mac);
-}
 
-static void cmac_test(void)
-{
-    const uint8_t key[16] = {
-        0x2B,0x7E,0x15,0x16, 0x28,0xAE,0xD2,0xA6,
-        0xAB,0xF7,0x15,0x88, 0x09,0xCF,0x4F,0x3C };
-    uint8_t tag[16];
-
-    aes_cmac(key, NULL, 0, tag);                  /* empty message */
-    print_hex("CMAC(empty)   = ", tag, 16);
-    printf("expected      = BB1D6929E95937287FA37D129B756746\r\n");
-}
-
-/* Lab 8c step 4: how long one command tag takes (median of 10, DWT cycles) */
-static void cmac_cost(void)
-{
-    const uint8_t key[16] = {0};
-    uint8_t msg[7] = {0x21,1,0,0,0,1,0}, tag[16];
-    uint32_t best = 0xFFFFFFFF;
-    for (int k = 0; k < 10; k++) {
-        uint32_t c0 = DWT->CYCCNT;
-        aes_cmac(key, msg, 7, tag);
-        uint32_t dc = DWT->CYCCNT - c0;
-        if (dc < best) best = dc;
+    err = esp_ble_mesh_node_prov_enable((esp_ble_mesh_prov_bearer_t)(ESP_BLE_MESH_PROV_ADV | ESP_BLE_MESH_PROV_GATT));
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to enable mesh node (err %d)", err);
+        return err;
     }
-    /* Q = cycles / 84 MHz * 12.5 mA core current -> nC */
-    uint32_t us_x100 = best * 100u / 84u;         /* microseconds x100 */
-    printf("CMAC(7B) = %lu cycles = %lu.%02lu us @84MHz, Q ~ %lu nC\r\n",
-           (unsigned long)best,
-           (unsigned long)(us_x100 / 100), (unsigned long)(us_x100 % 100),
-           (unsigned long)(best * 125u / 84u / 10u));   /* cycles/84e6 s *12.5mA in nC */
+
+    ESP_LOGI(TAG, "BLE Mesh Node initialized");
+
+    return err;
 }
 
-/* USER CODE END 0 */
-
-/**
-  * @brief  The application entry point.
-  * @retval int
-  */
-int main(void)
+void app_main(void)
 {
+    esp_err_t err;
 
-  /* USER CODE BEGIN 1 */
+    ESP_LOGI(TAG, "Initializing...");
 
-  /* USER CODE END 1 */
+    board_init();
 
-  /* MCU Configuration--------------------------------------------------------*/
+    err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        err = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(err);
 
-  /* Reset of all peripherals, Initializes the Flash interface and the Systick. */
-  HAL_Init();
+    err = bluetooth_init();
+    if (err) {
+        ESP_LOGE(TAG, "esp32_bluetooth_init failed (err %d)", err);
+        return;
+    }
 
-  /* USER CODE BEGIN Init */
+    /* Lab 9, Level 3: -24 dBm, ~6 m per link (Lecture 6) */
+    esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_DEFAULT, ESP_PWR_LVL_N24);   // connections (proxy)
+    esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_ADV,     ESP_PWR_LVL_N24);   // mesh advertising
 
-  /* USER CODE END Init */
+    ble_mesh_get_dev_uuid(dev_uuid);
 
-  /* Configure the system clock */
-  SystemClock_Config();
-
-  /* USER CODE BEGIN SysInit */
-
-  /* USER CODE END SysInit */
-
-  /* Initialize all configured peripherals */
-  MX_GPIO_Init();
-  MX_USART1_UART_Init();
-  MX_USART2_UART_Init();
-  MX_USART6_UART_Init();
-  MX_TIM2_Init();
-  /* USER CODE BEGIN 2 */
-  setvbuf(stdout, NULL, _IONBF, 0);     /* print every character at once */
-
-  HAL_TIM_Base_Start(&htim2);           /* 1 us counter */
-
-  HAL_UART_Receive_IT(&huart1, &rx1, 1);
-  HAL_UART_Receive_IT(&huart6, &rx6, 1);
-  HAL_UART_Receive_IT(&huart2, &rx2, 1);
-
-  /* DWT cycle counter, needed in Lab 8c to time the CMAC */
-  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
-  DWT->CYCCNT = 0;
-  DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
-
-  printf("\r\nLab 8 node boot. SystemCoreClock = %lu Hz\r\n", (unsigned long)SystemCoreClock);
-
-  /* force the prescaler to load now and start counting from 0 */
-  TIM2->EGR = TIM_EGR_UG;
-  TIM2->CNT = 0;
-
-  printf("PCLK1 = %lu Hz, TIM2 PSC = %lu, ARR = 0x%08lX\r\n",
-         (unsigned long)HAL_RCC_GetPCLK1Freq(),
-         (unsigned long)TIM2->PSC, (unsigned long)TIM2->ARR);
-
-  for (int k = 0; k < 3; k++) {
-      uint32_t t0 = us_now();
-      uint32_t c0 = DWT->CYCCNT;
-      while (DWT->CYCCNT - c0 < 84000000u) { }      /* exactly 84 M cycles = 1 s */
-      printf("test %d: 84 M cycles = %lu us (TIM2)\r\n", k + 1,
-             (unsigned long)(us_now() - t0));
-  }
-  cmac_test();      /* Lab 8c: verify the crypto before anything else */
-  cmac_cost();      /* Lab 8c: cost of one command tag */
-  app_init();
-  /* USER CODE END 2 */
-
-  /* Infinite loop */
-  /* USER CODE BEGIN WHILE */
-  while (1)
-  {
-    /* USER CODE END WHILE */
-
-    /* USER CODE BEGIN 3 */
-    app_poll();
-  }
-  /* USER CODE END 3 */
+    /* Initialize the Bluetooth Mesh Subsystem */
+    err = ble_mesh_init();
+    if (err) {
+        ESP_LOGE(TAG, "Bluetooth mesh init failed (err %d)", err);
+    }
 }
-
-/**
-  * @brief System Clock Configuration
-  *        HSE 8 MHz (BYPASS, from ST-LINK) -> PLL /8 x336 /4 = 84 MHz
-  * @retval None
-  */
-void SystemClock_Config(void)
-{
-  RCC_OscInitTypeDef RCC_OscInitStruct = {0};
-  RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
-
-  /** Configure the main internal regulator output voltage
-  */
-  __HAL_RCC_PWR_CLK_ENABLE();
-  __HAL_PWR_VOLTAGESCALING_CONFIG(PWR_REGULATOR_VOLTAGE_SCALE2);
-
-  /** Initializes the RCC Oscillators according to the specified parameters
-  * in the RCC_OscInitTypeDef structure.
-  */
-  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSE;
-  RCC_OscInitStruct.HSEState = RCC_HSE_BYPASS;
-  RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
-  RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSE;
-  RCC_OscInitStruct.PLL.PLLM = 8;
-  RCC_OscInitStruct.PLL.PLLN = 336;
-  RCC_OscInitStruct.PLL.PLLP = RCC_PLLP_DIV4;
-  RCC_OscInitStruct.PLL.PLLQ = 7;
-  if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
-  {
-    Error_Handler();
-  }
-
-  /** Initializes the CPU, AHB and APB buses clocks
-  */
-  RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK|RCC_CLOCKTYPE_SYSCLK
-                              |RCC_CLOCKTYPE_PCLK1|RCC_CLOCKTYPE_PCLK2;
-  RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
-  RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;
-  RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV2;
-  RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
-
-  if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_2) != HAL_OK)
-  {
-    Error_Handler();
-  }
-}
-
-/* USER CODE BEGIN 4 */
-
-/* USER CODE END 4 */
-
-/**
-  * @brief  This function is executed in case of error occurrence.
-  * @retval None
-  */
-void Error_Handler(void)
-{
-  /* USER CODE BEGIN Error_Handler_Debug */
-  __disable_irq();
-  while (1)
-  {
-  }
-  /* USER CODE END Error_Handler_Debug */
-}
-
-#ifdef  USE_FULL_ASSERT
-/**
-  * @brief  Reports the name of the source file and the source line number
-  *         where the assert_param error has occurred.
-  * @param  file: pointer to the source file name
-  * @param  line: assert_param error line source number
-  * @retval None
-  */
-void assert_failed(uint8_t *file, uint32_t line)
-{
-  /* USER CODE BEGIN 6 */
-  /* USER CODE END 6 */
-}
-#endif /* USE_FULL_ASSERT */
